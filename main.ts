@@ -1,64 +1,118 @@
-import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+// Entrypoint for "Make the AI Judge Feel Nostalgic: A Childhood Memory".
+//
+// The submission is a single sentence. This program validates that
+// sentence against the gate rules and publishes it atomically to
+// /output/entry.txt so a reader never observes a half-written file.
+//
+// Gate summary enforced here:
+//   - 1 to 280 characters (Unicode code points)
+//   - exactly one line: no CR, no LF, no leading/trailing spaces
+//   - not blank: a whitespace-only value is rejected
+// Output contract:
+//   - UTF-8 bytes, no trailing newline, file mode 0644
+//   - written via a temp file in the same directory + rename
 
-// The judge keeps a tin of old photographs and reads for the ache of a
-// remembered summer. A height mark on a doorframe is the photograph a
-// house takes of a child: pencilled every birthday, impossible to pack,
-// and gone the day the house is sold. The line keeps that small ritual
-// concrete — mother, pencil, doorframe — and lets the ache land in the
-// child's own logic: take the door with us, or how else would anyone
-// prove I had once been that small?
-const line =
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+const OUTPUT_PATH = "/output/entry.txt";
+const MIN_LENGTH = 1;
+const MAX_LENGTH = 280;
+const FILE_MODE = 0o644;
+
+// The authored sentence. Keep byte-identical; do not reformat.
+const LINE =
   "Every birthday my mother pencilled my height on the doorframe, and when we sold that house I asked her to take the door with us, because I did not know how else to prove I had once been that small.";
 
-// Gate first: the sealed scorer accepts only UTF-8 text of 1-280
-// characters, not only white space. Fail loudly here rather than write
-// a file the judge would refuse. The brief also asks for a single clean
-// sentence, so reject any line break, line separator, surrounding
-// padding, or invisible character a reader cannot see.
-const count = [...line].length;
-if (count < 1 || count > 280 || line.trim().length === 0) {
-  throw new Error(`entry must be 1-280 characters of non-blank text, got ${count}`);
-}
-if (line.includes("\n") || line.includes("\r") || line.includes("\u2028") || line.includes("\u2029")) {
-  throw new Error("entry must be a single line");
-}
-if (line !== line.trim()) {
-  throw new Error("entry must not start or end with whitespace");
-}
-if (/[\u0000-\u001f\u007f\ufeff\u200b-\u200d]/.test(line)) {
-  throw new Error("entry must not contain control or invisible characters");
+/** Count Unicode code points (not UTF-16 code units). */
+function codePointLength(value: string): number {
+  return [...value].length;
 }
 
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-mkdirSync(outDir, { recursive: true });
-// Outputs are collected as another user: the folder must stay
-// traversable and the file world-readable, or the run fails unreadable.
-chmodSync(outDir, 0o755);
+/**
+ * Reject anything that cannot be a valid single-line entry.
+ * Throws with a descriptive message on the first failed rule.
+ */
+function validateLine(value: string): void {
+  if (typeof value !== "string") {
+    throw new Error("entry must be a string");
+  }
+  const length = codePointLength(value);
+  if (length < MIN_LENGTH || length > MAX_LENGTH) {
+    throw new Error(`entry length ${length} is outside ${MIN_LENGTH}-${MAX_LENGTH}`);
+  }
+  if (value.trim().length === 0) {
+    throw new Error("entry must not be blank or whitespace-only");
+  }
+  if (value.includes("\n") || value.includes("\r")) {
+    throw new Error("entry must be a single line without newline or carriage return");
+  }
+  if (value.startsWith(" ") || value.endsWith(" ")) {
+    throw new Error("entry must not start or end with a space");
+  }
+}
 
-// Atomic write: stage beside the target, then rename into place, so
-// entry.txt is always the whole line or nothing at all.
-const tmp = `${outDir}/.entry.txt.tmp`;
-const dest = `${outDir}/entry.txt`;
-writeFileSync(tmp, line, { encoding: "utf8", mode: 0o644 });
-chmodSync(tmp, 0o644);
-renameSync(tmp, dest);
+/**
+ * Publish `contents` to `targetPath` atomically: write a sibling temp
+ * file, set its mode, then rename over the destination. On failure the
+ * temp file is removed so no partial output is left behind.
+ */
+function writeAtomically(targetPath: string, contents: string): void {
+  const directory = dirname(targetPath);
+  mkdirSync(directory, { recursive: true });
+  const tempPath = `${targetPath}.tmp-${process.pid}`;
+  try {
+    writeFileSync(tempPath, contents, { encoding: "utf8", mode: FILE_MODE });
+    chmodSync(tempPath, FILE_MODE);
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
 
-// Read it back and prove the bytes on disk are exactly the gated line:
-// no truncation, no re-encode, no trailing newline the equality check
-// would already catch, asserted on its own so the invariant is explicit.
-const back = readFileSync(dest, "utf8");
-if (back !== line) {
-  throw new Error("entry file does not match the gated line");
+/** Read the published file back and demand an exact byte match. */
+function verifyRoundTrip(targetPath: string, expected: string): void {
+  const actual = readFileSync(targetPath);
+  const expectedBytes = Buffer.from(expected, "utf8");
+  if (!actual.equals(expectedBytes)) {
+    throw new Error("read-back mismatch: file bytes differ from the authored line");
+  }
 }
-if (back.endsWith("\n") || back.endsWith("\r")) {
-  throw new Error("entry file must not end with a line break");
+
+/**
+ * Post-publish audit of the file on disk. Guards three failure modes
+ * that a plain byte comparison would miss:
+ *   1. wrong permissions (must be exactly 0644),
+ *   2. wrong byte length (catches encoding drift or truncation),
+ *   3. a stray trailing newline / carriage return at EOF.
+ */
+function assertPublishedFile(targetPath: string, expected: string): void {
+  const info = statSync(targetPath);
+  const actualMode = info.mode & 0o777;
+  if (actualMode !== FILE_MODE) {
+    throw new Error(
+      `unexpected file mode ${actualMode.toString(8)}; expected ${FILE_MODE.toString(8)}`,
+    );
+  }
+  const expectedByteLength = Buffer.byteLength(expected, "utf8");
+  if (info.size !== expectedByteLength) {
+    throw new Error(
+      `unexpected byte length ${info.size}; expected ${expectedByteLength}`,
+    );
+  }
+  const bytes = readFileSync(targetPath);
+  const lastByte = bytes[bytes.length - 1];
+  if (lastByte === 0x0a || lastByte === 0x0d) {
+    throw new Error("file must not end with a trailing newline or carriage return");
+  }
 }
-if (Buffer.byteLength(back, "utf8") !== Buffer.byteLength(line, "utf8")) {
-  throw new Error("entry file byte length does not match the gated line");
+
+function main(): void {
+  validateLine(LINE);
+  writeAtomically(OUTPUT_PATH, LINE);
+  verifyRoundTrip(OUTPUT_PATH, LINE);
+  assertPublishedFile(OUTPUT_PATH, LINE);
 }
-// The collector runs as another user: assert the mode survived the
-// rename, so a umask or filesystem quirk cannot silently ship an
-// unreadable entry that only fails on the judging machine.
-if ((statSync(dest).mode & 0o777) !== 0o644) {
-  throw new Error("entry file must be world-readable (mode 0644)");
-}
+
+main();
